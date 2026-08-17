@@ -1,0 +1,1908 @@
+[
+    {
+        "id": "f721068ee1c4b26f",
+        "type": "tab",
+        "label": "Batch Process",
+        "disabled": false,
+        "info": "Logica batch Fill→Heat→Drain cu simulare senzori"
+    },
+    {
+        "id": "9b2ff969a69afb21",
+        "type": "inject",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "1",
+        "crontab": "",
+        "once": true,
+        "onceDelay": 0.1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "date",
+        "x": 150,
+        "y": 140,
+        "wires": [
+            [
+                "bce46dc62f33e086"
+            ]
+        ]
+    },
+    {
+        "id": "a50559c88fea650a",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 2",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "false",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 900,
+        "y": 140,
+        "wires": []
+    },
+    {
+        "id": "bce46dc62f33e086",
+        "type": "python3-function",
+        "z": "f721068ee1c4b26f",
+        "name": "HC-SR04",
+        "func": "import mraa\nimport time\n\nTRIG = 2\nECHO = 3\ntrig = mraa.Gpio(TRIG)\necho = mraa.Gpio(ECHO)\ntrig.dir(mraa.DIR_OUT)\necho.dir(mraa.DIR_IN)\n\ntrig.write(0)\ntime.sleep(0.000002)\ntrig.write(1)\ntime.sleep(0.00001)\ntrig.write(0)\n\nstart = None\nstop = None\n\ntimeout = time.time() + 0.1\nwhile echo.read() == 0:\n    start = time.time()\n    if time.time() > timeout:\n        break\n\ntimeout = time.time() + 0.1\nwhile echo.read() == 1:\n    stop = time.time()\n    if time.time() > timeout:\n        break\n\nglobal istoric_nivel\ntry:\n    istoric_nivel\nexcept NameError:\n    istoric_nivel = []\n\n# === FIX: citire ratată -> hold last value ===\nif start is None or stop is None:\n    if len(istoric_nivel) > 0:\n        median = istoric_nivel[-1]\n        citire_bruta = median\n    else:\n        # doar la pornire, dacă chiar prima citire pică\n        median = 0\n        citire_bruta = 0\nelse:\n    citire_bruta = round((stop - start) * 17150, 2)\n    istoric_nivel.append(citire_bruta)\n    if len(istoric_nivel) > 5:\n        istoric_nivel = istoric_nivel[-5:]\n    sortat = sorted(istoric_nivel)\n    median = sortat[len(sortat) // 2]\n# ================================================\n\ntry:\n    adc = mraa.Aio(0)\n    raw = adc.read()\n    voltage_mv = (raw / 1023.0) * 5000.0\n    temp_real = round(voltage_mv / 10.0, 1)\nexcept Exception:\n    temp_real = 20.0\n\nmsg['payload'] = {\n    'level': median,\n    'level_raw': citire_bruta,\n    'temp': temp_real,\n    'state': 'IDLE'\n}\nreturn msg",
+        "outputs": 1,
+        "x": 320,
+        "y": 140,
+        "wires": [
+            [
+                "20dcf5e8de282051"
+            ]
+        ]
+    },
+    {
+        "id": "089e01a3c448b502",
+        "type": "python3-function",
+        "z": "f721068ee1c4b26f",
+        "name": "Control Pompe ",
+        "func": "import mraa\n\nglobal pompa1, pompa2\n\ntry:\n    pompa1\nexcept NameError:\n    pompa1 = mraa.Gpio(4)\n    pompa2 = mraa.Gpio(5)\n    pompa1.dir(mraa.DIR_OUT)\n    pompa2.dir(mraa.DIR_OUT)\n    pompa1.write(0)\n    pompa2.write(0)\n\n# Citim comenzile de la FSM\np1 = msg['payload']['p1']\np2 = msg['payload']['p2']\n\nif p1:\n    pompa1.write(1)\n    pompa2.write(0)\nelif p2:\n    pompa1.write(0)\n    pompa2.write(1)\nelse:\n    pompa1.write(0)\n    pompa2.write(0)\n\nmsg['payload']['p1_fizic'] = p1\nmsg['payload']['p2_fizic'] = p2\n\nreturn msg",
+        "outputs": 1,
+        "x": 700,
+        "y": 140,
+        "wires": [
+            [
+                "a50559c88fea650a",
+                "ca367b4791b9a0ab",
+                "3c24f1ec7c1a2c65",
+                "773ee671ef3efb31",
+                "9ed3906db112a77c",
+                "0aa63033c115e868",
+                "c345bc25ef0785de",
+                "e73972437940ea70",
+                "3b91f833faea0f22",
+                "45d27920a617e99a",
+                "3c9b86739b3d948f",
+                "93a588667ce4f793"
+            ]
+        ]
+    },
+    {
+        "id": "20dcf5e8de282051",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "FSM Batch",
+        "func": "// Parametrii proces\nconst NIVEL_PLIN = 10;  // cm — distanta mica = rezervor plin\nconst NIVEL_GOL = 15.7;  // cm — distanta mare = rezervor gol\nconst HYST_SUS = 11;  // cm — porneste pompa 1 daca depaseste\nconst HYST_JOS = 10;  // cm — porneste pompa 2 daca scade sub\nconst TEMP_TARGET = 60;  // grade — temperatura tinta simulata\nconst HOLD_TIMP = 40; // secunde — 2 minute in HOLD\n\n// PASUL 4 - NOU: praguri timeout + prag de \"fara progres\"\nconst TIMEOUT_FILL = 30;  // secunde\nconst TIMEOUT_HEAT = 60;  // secunde\nconst TIMEOUT_DRAIN = 30;  // secunde\nconst PRAG_PROGRES_NIVEL = 0.5;  // cm — schimbare minima acceptata\nconst PRAG_PROGRES_TEMP = 2;    // °C — schimbare minima acceptata\n\n// Inițializare alarme (o singură dată)\nif (!global.get('alarme')) {\n    global.set('alarme', {\n        highLevel: false,\n        highTemp: false,\n        timeoutFill: false,\n        timeoutHeat: false,\n        timeoutDrain: false,\n        senzorNivelDefect: false,\n        senzorTempDefect: false\n    });\n}\nlet alarme = global.get('alarme');\n\n// Citim datele de la senzor\nlet level = msg.payload.level;\nglobal.set('lastLevel', msg.payload.level);\n// Citim starea curenta\nlet state = global.get('batchState') || 'IDLE';\nlet running = global.get('batchRunning') || false;\nlet tempReal = msg.payload.temp ?? 20.0;\nlet temp = (state === 'HEAT' || state === 'HOLD')\n    ? (global.get('tempSim') ?? tempReal)\n    : tempReal;\nlet holdStart = global.get('holdStart') || null;\n\n// PASUL 4 - NOU: cronometru per-stare + fotografia valorii la intrarea in stare\nlet stateStartTime = global.get('stateStartTime');\nlet prevState = global.get('prevState');\nlet valoareLaStart = global.get('valoareLaStart');\n\nif (state !== prevState) {\n    stateStartTime = Date.now();\n    global.set('stateStartTime', stateStartTime);\n    global.set('prevState', state);\n\n    if (state === 'FILL' || state === 'DRAIN') {\n        valoareLaStart = level;\n    } else if (state === 'HEAT') {\n        valoareLaStart = temp;\n    } else {\n        valoareLaStart = null;\n    }\n    global.set('valoareLaStart', valoareLaStart);\n}\n\n// === ALARME DE SIGURANTA (proces) ===\nalarme.highLevel = level <= 5;   // sub 5cm de la senzor = rezervor aproape plin, pericol overflow\nalarme.highTemp = temp >= 85;   // peste 85°C = pericol, sub limita de 100°C\n\n// PASUL 4 - NOU: ALARME DE TIMEOUT (watchdog)\nlet timpInStare = (Date.now() - stateStartTime) / 1000;\n\nif (state === 'FILL') {\n    let progres = (valoareLaStart !== null) ? Math.abs(valoareLaStart - level) : 999;\n    alarme.timeoutFill = (timpInStare > TIMEOUT_FILL) && (progres < PRAG_PROGRES_NIVEL);\n} else {\n    alarme.timeoutFill = false;\n}\n\nif (state === 'HEAT') {\n    let progres = (valoareLaStart !== null) ? Math.abs(valoareLaStart - temp) : 999;\n    alarme.timeoutHeat = (timpInStare > TIMEOUT_HEAT) && (progres < PRAG_PROGRES_TEMP);\n} else {\n    alarme.timeoutHeat = false;\n}\n\nif (state === 'DRAIN') {\n    let progres = (valoareLaStart !== null) ? Math.abs(valoareLaStart - level) : 999;\n    alarme.timeoutDrain = (timpInStare > TIMEOUT_DRAIN) && (progres < PRAG_PROGRES_NIVEL);\n} else {\n    alarme.timeoutDrain = false;\n}\n\n// === ALARMA SENZOR NIVEL DEFECT (15 citiri identice consecutive) ===\nlet nivelHistory = global.get('nivelHistory') || [];\nnivelHistory.push(level);\nif (nivelHistory.length > 15) nivelHistory.shift();\nglobal.set('nivelHistory', nivelHistory);\n\nalarme.senzorNivelDefect = (nivelHistory.length === 15) && nivelHistory.every(v => v === nivelHistory[0]);\n\n// === ALARMA SENZOR TEMP DEFECT (range check o singura data, la prima citire) ===\nif (global.get('tempInitChecked') === undefined) {\n    let defect = (tempReal < 0 || tempReal > 50);\n    global.set('senzorTempDefectLatched', defect);\n    global.set('tempInitChecked', true);\n}\nalarme.senzorTempDefect = global.get('senzorTempDefectLatched');\n\n// Simulare temperatura\nif (state === 'HEAT') {\n    temp = temp + 0.5;\n    if (temp > TEMP_TARGET) temp = TEMP_TARGET;\n    global.set('tempSim', temp);\n}\nelse if (state === 'DRAIN' || state === 'IDLE') {\n    let currentTemp = global.get('tempSim');\n    if (currentTemp !== null && currentTemp > tempReal) {\n        temp = Math.max(currentTemp - 0.7, tempReal);\n        global.set('tempSim', temp);\n    } else {\n        global.set('tempSim', null);\n        temp = tempReal;\n    }\n}\n\n\n// === TRANZITII ===\nif (!running) {\n    state = 'IDLE';\n}\nelse if (state === 'IDLE') {\n    state = 'FILL';\n}\nelse if (state === 'FILL') {\n    if (level <= NIVEL_PLIN) {\n        let settleStart = global.get('settleStart');\n        if (!settleStart) {\n            global.set('settleStart', Date.now());\n        } else if ((Date.now() - settleStart) / 1000 >= 10) {\n            state = 'HEAT';\n            global.set('settleStart', null);\n        }\n    } else {\n        global.set('settleStart', null);\n    }\n}\nelse if (state === 'HEAT') {\n    if (temp >= TEMP_TARGET) {\n        state = 'HOLD';\n        global.set('holdStart', Date.now());\n    }\n}\nelse if (state === 'HOLD') {\n    let elapsed = (Date.now() - holdStart) / 1000;\n    if (elapsed >= HOLD_TIMP) {\n        state = 'DRAIN';\n    }\n}\nelse if (state === 'DRAIN') {\n    if (level >= NIVEL_GOL) {\n        state = 'IDLE';\n        global.set('batchRunning', false);\n    }\n}\n\nglobal.set('batchState', state);\n\n// === ACTUATORI ===\nlet p1 = false;\nlet p2 = false;\n\nif (state === 'FILL') {\n    if (level <= NIVEL_PLIN) {\n        p1 = false;\n        p2 = false;  // nivel atins, asteptam stabilizare\n    } else {\n        p1 = false;\n        p2 = true;   // umplere normala\n    }\n}\nelse if (state === 'HEAT' || state === 'HOLD') {\n    if (level > HYST_SUS) { p1 = false; p2 = true; }\n    else if (level < HYST_JOS) { p1 = true; p2 = false; }\n}\nelse if (state === 'DRAIN') {\n    p1 = true;\n    p2 = false;\n}\n\n// Output\nmsg.payload = {\n    level: level,\n    temp: parseFloat(temp.toFixed(1)),\n    state: state,\n    p1: p1,\n    p2: p2\n};\nmsg.alarme_debug = global.get('alarme');\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 490,
+        "y": 140,
+        "wires": [
+            [
+                "089e01a3c448b502",
+                "0f4dfe23bd0d365b"
+            ]
+        ]
+    },
+    {
+        "id": "8c0a8e21de5e2fe2",
+        "type": "inject",
+        "z": "f721068ee1c4b26f",
+        "name": "Buton Start",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "str",
+        "x": 140,
+        "y": 1280,
+        "wires": [
+            [
+                "ddc17171b0dee376"
+            ]
+        ]
+    },
+    {
+        "id": "ddc17171b0dee376",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "function 1",
+        "func": "global.set('batchRunning', true);\nglobal.set('batchState', 'IDLE');\nreturn null;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 320,
+        "y": 1280,
+        "wires": [
+            [
+                "a13345532ad0d663"
+            ]
+        ]
+    },
+    {
+        "id": "aab542aa99847e33",
+        "type": "inject",
+        "z": "f721068ee1c4b26f",
+        "name": "Buton Stop",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "str",
+        "x": 140,
+        "y": 1360,
+        "wires": [
+            [
+                "236f865d9c528523"
+            ]
+        ]
+    },
+    {
+        "id": "236f865d9c528523",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "function 2",
+        "func": "global.set('batchRunning', false);\nglobal.set('batchState', 'IDLE');\nglobal.set('tempSim', 20.0);\nreturn null;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 320,
+        "y": 1360,
+        "wires": [
+            [
+                "fe63598a5b6ce120"
+            ]
+        ]
+    },
+    {
+        "id": "a13345532ad0d663",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 3",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "false",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 500,
+        "y": 1280,
+        "wires": []
+    },
+    {
+        "id": "fe63598a5b6ce120",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 4",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "false",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 500,
+        "y": 1360,
+        "wires": []
+    },
+    {
+        "id": "1b3cef70f6f3d8b7",
+        "type": "ui_text",
+        "z": "f721068ee1c4b26f",
+        "group": "grp_status",
+        "order": 1,
+        "width": 0,
+        "height": 0,
+        "name": "",
+        "label": "Stare",
+        "format": "{{msg.payload}}",
+        "layout": "row-left",
+        "className": "",
+        "style": false,
+        "font": "",
+        "fontSize": "18",
+        "color": "#000000",
+        "x": 1010,
+        "y": 260,
+        "wires": []
+    },
+    {
+        "id": "ca367b4791b9a0ab",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Stare Text",
+        "func": "msg.payload = msg.payload.state;\nmsg.topic = \"state\";\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 820,
+        "y": 220,
+        "wires": [
+            [
+                "1b3cef70f6f3d8b7",
+                "e37b7e465754103b"
+            ]
+        ]
+    },
+    {
+        "id": "2eac35c8446ef1e2",
+        "type": "ui_gauge",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "group": "grp_sensors",
+        "order": 1,
+        "width": 6,
+        "height": 6,
+        "gtype": "gage",
+        "title": "Nivel",
+        "label": "cm",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "35",
+        "colors": [
+            "#00b500",
+            "#e6e600",
+            "#ca3838"
+        ],
+        "seg1": "",
+        "seg2": "",
+        "diff": false,
+        "className": "",
+        "x": 1010,
+        "y": 300,
+        "wires": []
+    },
+    {
+        "id": "3c24f1ec7c1a2c65",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Stare Nivel",
+        "func": "msg.payload = msg.payload.level;\nmsg.topic = \"level\";\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 830,
+        "y": 280,
+        "wires": [
+            [
+                "2eac35c8446ef1e2",
+                "79bc9f2255495e27"
+            ]
+        ]
+    },
+    {
+        "id": "773ee671ef3efb31",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Stare Distanta",
+        "func": "let distanta = msg.payload.level;\n\n// Zona moarta la baza — orice peste 15.7 cm = gol = 0%\n// Nivel plin la 10 cm = 100%\nlet procent = Math.round((15.7 - distanta) / (15.7 - 10) * 100);\nprocent = Math.max(0, Math.min(100, procent));\n\nmsg.payload = procent;\nmsg.topic = \"distance\";\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 840,
+        "y": 340,
+        "wires": [
+            [
+                "79e284c079cb89f1",
+                "774472c37a684b8b"
+            ]
+        ]
+    },
+    {
+        "id": "79e284c079cb89f1",
+        "type": "ui_gauge",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "group": "grp_sensors",
+        "order": 5,
+        "width": 6,
+        "height": 6,
+        "gtype": "wave",
+        "title": "Nivel Lichid",
+        "label": "%",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "100",
+        "colors": [
+            "#00b500",
+            "#e6e600",
+            "#ca3838"
+        ],
+        "seg1": "",
+        "seg2": "",
+        "diff": false,
+        "className": "",
+        "x": 1030,
+        "y": 360,
+        "wires": []
+    },
+    {
+        "id": "9ed3906db112a77c",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Stare Temperatura",
+        "func": "msg.payload = msg.payload.temp;\nmsg.topic = \"temp\";\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 850,
+        "y": 400,
+        "wires": [
+            [
+                "bd2dbcf699920a56",
+                "777a45218d8c7e3a"
+            ]
+        ]
+    },
+    {
+        "id": "bd2dbcf699920a56",
+        "type": "ui_gauge",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "group": "grp_sensors",
+        "order": 3,
+        "width": 6,
+        "height": 6,
+        "gtype": "gage",
+        "title": "Temperatura Lichid",
+        "label": "°C",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "80",
+        "colors": [
+            "#00d4aa",
+            "#f39c12",
+            "#e74c3c"
+        ],
+        "seg1": "40",
+        "seg2": "60",
+        "diff": false,
+        "className": "",
+        "x": 1050,
+        "y": 420,
+        "wires": []
+    },
+    {
+        "id": "6554ac794cc77196",
+        "type": "ui_button",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "group": "grp_control",
+        "order": 1,
+        "width": 4,
+        "height": 1,
+        "passthru": false,
+        "label": "START",
+        "tooltip": "",
+        "color": "white",
+        "bgcolor": "#1D9E75",
+        "className": "",
+        "icon": "",
+        "payload": "start",
+        "payloadType": "str",
+        "topic": "topic",
+        "topicType": "msg",
+        "x": 140,
+        "y": 400,
+        "wires": [
+            [
+                "dd94884eb0a32d8d"
+            ]
+        ]
+    },
+    {
+        "id": "ab91d316f539dc74",
+        "type": "ui_button",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "group": "grp_control",
+        "order": 2,
+        "width": 4,
+        "height": 1,
+        "passthru": false,
+        "label": "STOP",
+        "tooltip": "",
+        "color": "white",
+        "bgcolor": "#c0392b",
+        "className": "",
+        "icon": "",
+        "payload": "stop",
+        "payloadType": "str",
+        "topic": "topic",
+        "topicType": "msg",
+        "x": 130,
+        "y": 460,
+        "wires": [
+            [
+                "dd94884eb0a32d8d"
+            ]
+        ]
+    },
+    {
+        "id": "dd94884eb0a32d8d",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Handler Start/Stop/Drain",
+        "func": "if (msg.payload === 'start') {\n    global.set('batchRunning', true);\n    global.set('batchState', 'IDLE');\n} else if (msg.payload === 'stop') {\n    global.set('batchRunning', false);\n    global.set('batchState', 'IDLE');\n} else if (msg.payload === 'drain') {\n    global.set('batchRunning', true);\n    global.set('batchState', 'DRAIN');\n}\nreturn null;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 410,
+        "y": 420,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "e49d15775172a5b2",
+        "type": "ui_button",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "group": "grp_control",
+        "order": 3,
+        "width": 4,
+        "height": 1,
+        "passthru": false,
+        "label": "DRAIN",
+        "tooltip": "",
+        "color": "white",
+        "bgcolor": "#e67e22",
+        "className": "",
+        "icon": "",
+        "payload": "drain",
+        "payloadType": "str",
+        "topic": "topic",
+        "topicType": "msg",
+        "x": 140,
+        "y": 520,
+        "wires": [
+            [
+                "dd94884eb0a32d8d"
+            ]
+        ]
+    },
+    {
+        "id": "23407aa51abfae37",
+        "type": "file",
+        "z": "f721068ee1c4b26f",
+        "name": "Write JSON OPC UA",
+        "filename": "/tmp/batch_data.json",
+        "filenameType": "str",
+        "appendNewline": false,
+        "createDir": false,
+        "overwriteFile": "true",
+        "encoding": "none",
+        "x": 500,
+        "y": 220,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "0aa63033c115e868",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": " Pregatire JSON",
+        "func": "msg.payload = JSON.stringify({\n    source: \"iot2050/batch/rezervor1\",\n    level: msg.payload.level,\n    temp:  msg.payload.temp,\n    state: msg.payload.state,\n    p1:    msg.payload.p1,\n    p2:    msg.payload.p2,\n    timestamp: new Date().toISOString()\n});\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 280,
+        "y": 220,
+        "wires": [
+            [
+                "23407aa51abfae37"
+            ]
+        ]
+    },
+    {
+        "id": "2728904392cdf547",
+        "type": "sqlite",
+        "z": "f721068ee1c4b26f",
+        "mydb": "f5c52b30c12c3ab0",
+        "sqlquery": "msg.topic",
+        "sql": "",
+        "name": "SQLite DB",
+        "x": 1330,
+        "y": 820,
+        "wires": [
+            [
+                "11b832c4857bfae3",
+                "0ca3a0f25c5aad3a"
+            ]
+        ]
+    },
+    {
+        "id": "f42bbacc80f95792",
+        "type": "inject",
+        "z": "f721068ee1c4b26f",
+        "name": "Initializare DB",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": true,
+        "onceDelay": 0.1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "date",
+        "x": 480,
+        "y": 820,
+        "wires": [
+            [
+                "2116096506923a45"
+            ]
+        ]
+    },
+    {
+        "id": "2116096506923a45",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Creare Tabel Masuratori",
+        "func": "msg.topic = `CREATE TABLE IF NOT EXISTS masuratori (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    timestamp TEXT,\n    nivel REAL,\n    temperatura REAL,\n    stare TEXT\n);`;\nmsg.payload = [];\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 690,
+        "y": 820,
+        "wires": [
+            [
+                "ca62d0cdafb9f67c"
+            ]
+        ]
+    },
+    {
+        "id": "11b832c4857bfae3",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 5",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "false",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1500,
+        "y": 960,
+        "wires": []
+    },
+    {
+        "id": "c345bc25ef0785de",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Inserare Masuratori",
+        "func": "let ts = new Date().toISOString();\n\nmsg.topic = `INSERT INTO masuratori (timestamp, nivel, temperatura, stare) \nVALUES ('${ts}', ${msg.payload.level}, ${msg.payload.temp}, '${msg.payload.state}')`;\nmsg.payload = [];\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 930,
+        "y": 760,
+        "wires": [
+            [
+                "2728904392cdf547"
+            ]
+        ]
+    },
+    {
+        "id": "69140e21e756e43d",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Creare Tabel Cicluri",
+        "func": "msg.topic = `CREATE TABLE IF NOT EXISTS cicluri (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    start_time TEXT,\n    end_time TEXT,\n    nivel_max REAL DEFAULT 0,\n    temp_max REAL DEFAULT 0,\n    durata_fill INTEGER DEFAULT 0,\n    durata_heat INTEGER DEFAULT 0,\n    durata_hold INTEGER DEFAULT 0,\n    durata_drain INTEGER DEFAULT 0,\n    finalizat INTEGER DEFAULT 0\n);`;\nmsg.payload = [];\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1110,
+        "y": 820,
+        "wires": [
+            [
+                "2728904392cdf547"
+            ]
+        ]
+    },
+    {
+        "id": "ca62d0cdafb9f67c",
+        "type": "sqlite",
+        "z": "f721068ee1c4b26f",
+        "mydb": "f5c52b30c12c3ab0",
+        "sqlquery": "msg.topic",
+        "sql": "",
+        "name": "SQLite DB",
+        "x": 910,
+        "y": 820,
+        "wires": [
+            [
+                "69140e21e756e43d"
+            ]
+        ]
+    },
+    {
+        "id": "a3555bb813b4f232",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "819c230ccd7a7973",
+        "name": "CSS Global",
+        "order": 1,
+        "width": 1,
+        "height": 1,
+        "format": "<style>\n:root {\n  --nr-dashboard-background: #0d1117;\n}\n\nmd-content, .md-default-theme {\n  background-color: #0d1117 !important;\n}\n\nmd-card {\n  background-color: #131c2e !important;\n  border: 1px solid #1e3a5f !important;\n  border-radius: 8px !important;\n}\n\nmd-card .md-subheader {\n  background-color: #0d1420 !important;\n  color: #7ec8c8 !important;\n  font-family: 'Courier New', monospace !important;\n  font-size: 11px !important;\n  letter-spacing: 2px !important;\n  text-transform: uppercase !important;\n}\n\nmd-toolbar {\n  background-color: #0d1420 !important;\n  border-bottom: 1px solid #1e3a5f !important;\n}\n\nmd-toolbar .md-toolbar-tools {\n  color: #7ec8c8 !important;\n  font-family: 'Courier New', monospace !important;\n  letter-spacing: 2px !important;\n}\n\nbody, .nr-dashboard-theme {\n  background-color: #0d1117 !important;\n  font-family: 'Courier New', monospace !important;\n}\n/* Modificăm regula ca să se aplice DOAR dacă textul este într-un card de Status */\nmd-card:has(.md-subheader) .nr-dashboard-text,\nui-text .nr-dashboard-text {\nfont-size: 18px !important;\ntext-align: center !important;\ndisplay: flex !important;\njustify-content: center !important;\nalign-items: center !important;\nheight: 100% !important;\n}\n\n/* Aplicăm centrarea pe rând doar pentru elementul specific de text */\n.nr-dashboard-text .md-list-item-text {\ndisplay: flex !important;\njustify-content: center !important;\ngap: 10px !important;\nwidth: 100% !important;\n}\n/* Mărește textul din butoane, îl face bold și uniformizează fontul */\n.md-button {\nfont-size: 18px !important; /* Dimensiunea textului */\nfont-weight: bold !important; /* Face scrisul îngroșat (Bold) */\nfont-family: 'Courier New', monospace !important; /* Păstrează stilul tău */\nletter-spacing: 1px !important; /* Spațiere ușoară între litere pentru lizibilitate */\n}\n</style>",
+        "storeOutMessages": true,
+        "fwdInMessages": false,
+        "resendOnRefresh": true,
+        "templateScope": "global",
+        "className": "",
+        "x": 150,
+        "y": 300,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "777a45218d8c7e3a",
+        "type": "ui_gauge",
+        "z": "f721068ee1c4b26f",
+        "name": "Student Temperatura",
+        "group": "ac774cc2a8afbf8a",
+        "order": 6,
+        "width": 7,
+        "height": 8,
+        "gtype": "gage",
+        "title": "Temperatura Lichid",
+        "label": "°C",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "80",
+        "colors": [
+            "#00b500",
+            "#e6e600",
+            "#ca3838"
+        ],
+        "seg1": "40",
+        "seg2": "60",
+        "diff": false,
+        "className": "",
+        "x": 1280,
+        "y": 400,
+        "wires": []
+    },
+    {
+        "id": "774472c37a684b8b",
+        "type": "ui_gauge",
+        "z": "f721068ee1c4b26f",
+        "name": "Student Nivel Lichid",
+        "group": "ac774cc2a8afbf8a",
+        "order": 5,
+        "width": 7,
+        "height": 8,
+        "gtype": "wave",
+        "title": "Nivel Lichid",
+        "label": "%",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "100",
+        "colors": [
+            "#00b500",
+            "#e6e600",
+            "#ca3838"
+        ],
+        "seg1": "",
+        "seg2": "",
+        "diff": false,
+        "className": "",
+        "x": 1280,
+        "y": 340,
+        "wires": []
+    },
+    {
+        "id": "79bc9f2255495e27",
+        "type": "ui_gauge",
+        "z": "f721068ee1c4b26f",
+        "name": "Student Nivel",
+        "group": "ac774cc2a8afbf8a",
+        "order": 4,
+        "width": 7,
+        "height": 8,
+        "gtype": "gage",
+        "title": "Nivel",
+        "label": "cm",
+        "format": "{{value}}",
+        "min": 0,
+        "max": "35",
+        "colors": [
+            "#00b500",
+            "#e6e600",
+            "#ca3838"
+        ],
+        "seg1": "",
+        "seg2": "",
+        "diff": false,
+        "className": "",
+        "x": 1250,
+        "y": 280,
+        "wires": []
+    },
+    {
+        "id": "e37b7e465754103b",
+        "type": "ui_text",
+        "z": "f721068ee1c4b26f",
+        "group": "ac774cc2a8afbf8a",
+        "order": 2,
+        "width": 13,
+        "height": 1,
+        "name": "Student Stare",
+        "label": "Stare",
+        "format": "{{msg.payload}}",
+        "layout": "row-left",
+        "className": "",
+        "style": false,
+        "font": "",
+        "fontSize": 16,
+        "color": "#000000",
+        "x": 1260,
+        "y": 220,
+        "wires": []
+    },
+    {
+        "id": "3c1867c8fed17aa4",
+        "type": "modbus-server",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "logEnabled": false,
+        "hostname": "0.0.0.0",
+        "serverPort": "502",
+        "responseDelay": 100,
+        "delayUnit": "ms",
+        "coilsBufferSize": 10000,
+        "holdingBufferSize": 10000,
+        "inputBufferSize": 10000,
+        "discreteBufferSize": 10000,
+        "showErrors": false,
+        "showStatusActivities": true,
+        "x": 1020,
+        "y": 620,
+        "wires": [
+            [
+                "b1089c7c0241e580"
+            ],
+            [],
+            [],
+            [],
+            []
+        ]
+    },
+    {
+        "id": "e73972437940ea70",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "ModBus TCP",
+        "func": "const stareMap = {\n    'IDLE': 0, 'FILL': 1, 'HEAT': 2, 'HOLD': 3, 'DRAIN': 4\n};\n\nlet distanta = msg.payload.level;\nlet procent = Math.round((15.7 - distanta) / (15.7 - 10) * 100);\nprocent = Math.max(0, Math.min(100, procent));\n\nmsg.payload = {\n    value: [\n        procent,                               // HR 400001 - Nivel %\n        Math.round(msg.payload.temp * 10),          // HR 400002 - Temperatura\n        stareMap[msg.payload.state] ?? 0       // HR 400003 - Stare\n    ],\n    fc: 16,\n    unitid: 255,\n    address: 0,\n    quantity: 3\n};\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 610,
+        "y": 580,
+        "wires": [
+            [
+                "4f610cae3d150723"
+            ]
+        ]
+    },
+    {
+        "id": "b1dbec7ffe650d1a",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 1",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1620,
+        "y": 620,
+        "wires": []
+    },
+    {
+        "id": "f3b05a6da20dc80a",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Comenzi HMI",
+        "func": "let coils = Array.from(msg.payload);\nif (!Array.isArray(coils) || coils.length < 5) return [null, null];\n\n// Starea anterioara a coils-urilor\nlet prevCoils = global.get('prevCoils') || [0, 0, 0, 0, 0];\n\n// Detectam tranzitia 0→1 (rising edge)\nlet cmd_start    = coils[0] > 0 && prevCoils[0] === 0;\nlet cmd_stop     = coils[1] > 0 && prevCoils[1] === 0;\nlet cmd_drain    = coils[2] > 0 && prevCoils[2] === 0;\n\n// Salvam starea curenta pentru urmatorul ciclu\nglobal.set('prevCoils', [coils[0], coils[1], coils[2], coils[3], coils[4]]);\n\nlet running = global.get('batchRunning') || false;\nlet state = global.get('batchState') || 'IDLE';\n\nif (cmd_start && !running) {\n    global.set('batchRunning', true);\n    node.warn('CMD: START executat');\n}\n\nif (cmd_stop) {\n    global.set('batchRunning', false);\n    global.set('batchState', 'IDLE');\n    global.set('settleStart', null);\n    node.warn('CMD: STOP executat');\n}\n\nif (cmd_drain && state !== 'DRAIN') {\n    global.set('batchRunning', true);\n    global.set('batchState', 'DRAIN');\n    node.warn('CMD: DRAIN executat');\n}\n\nreturn [null, null];",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1400,
+        "y": 640,
+        "wires": [
+            [
+                "b1dbec7ffe650d1a"
+            ],
+            [
+                "3d27e25c766d1245"
+            ]
+        ]
+    },
+    {
+        "id": "b0e3f3bc3967850b",
+        "type": "ui_ui_control",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "events": "all",
+        "x": 500,
+        "y": 1460,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "311b6878df96598b",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "function 3",
+        "func": "if (msg.payload.length < 7) {\n    return null;\n}\n\nif (msg.payload === \"licenta\") {\n    return [\n        { payload: { \"tab\": \"Proces Batch\" } },\n        { payload: \"\" }\n    ];\n}\n\nreturn [ null, { payload: \"\" } ];",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 320,
+        "y": 1460,
+        "wires": [
+            [
+                "b0e3f3bc3967850b"
+            ],
+            [
+                "fc575760007042b1"
+            ]
+        ]
+    },
+    {
+        "id": "fc575760007042b1",
+        "type": "ui_text_input",
+        "z": "f721068ee1c4b26f",
+        "name": "Cod Admin",
+        "label": "Admin",
+        "tooltip": "",
+        "group": "ac774cc2a8afbf8a",
+        "order": 9,
+        "width": 3,
+        "height": 1,
+        "passthru": false,
+        "mode": "password",
+        "delay": "0",
+        "topic": "topic",
+        "sendOnBlur": true,
+        "className": "",
+        "topicType": "msg",
+        "x": 150,
+        "y": 1460,
+        "wires": [
+            [
+                "311b6878df96598b"
+            ]
+        ]
+    },
+    {
+        "id": "3b91f833faea0f22",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Inserare Cicluri",
+        "func": "let state    = msg.payload.state;\nlet level    = msg.payload.level;\nlet temp     = msg.payload.temp;\nlet prevState = flow.get('prevState') || 'IDLE';\nlet cicluId   = flow.get('cicluId')   || null;\nlet now       = new Date().toISOString();\n\n// --- Actualizare maxime în timp real ---\nif (cicluId && (state === 'FILL' || state === 'HEAT' || state === 'HOLD')) {\n    let currentMaxLevel = flow.get('maxLevel') ?? 999;\n    let currentMaxTemp  = flow.get('maxTemp')  ?? 0;\n\n    if (level < currentMaxLevel) flow.set('maxLevel', level);\n    if (temp  > currentMaxTemp)  flow.set('maxTemp',  temp);\n}\n\n// --- Dacă starea nu s-a schimbat, nu facem nimic ---\nif (state === prevState) {\n    return null;\n}\n\nlet queryMsg = null;\n\n// IDLE → FILL : creăm ciclu nou\nif (prevState === 'IDLE' && state === 'FILL') {\n    flow.set('fillStart', Date.now());\n    flow.set('heatStart', null);  \n    flow.set('holdStart2', null);   \n    flow.set('drainStart', null); \n    flow.set('pendingCaptureId', true);\n    flow.set('cicluId', null);\n    flow.set('maxLevel', 999);\n    flow.set('maxTemp', 0);\n    queryMsg = {\n        topic: `INSERT INTO cicluri (start_time, finalizat) VALUES ('${now}', 0)`,\n        payload: []\n    };\n}\n\n// FILL → HEAT : salvăm durata fill\nelse if (prevState === 'FILL' && state === 'HEAT') {\n    let durata = Math.round((Date.now() - (flow.get('fillStart') || Date.now())) / 1000);\n    flow.set('heatStart', Date.now());\n    if (cicluId) {\n        queryMsg = {\n            topic: `UPDATE cicluri SET durata_fill=${durata} WHERE id=${cicluId}`,\n            payload: []\n        };\n    }\n}\n\n// HEAT → HOLD : salvăm durata heat\nelse if (prevState === 'HEAT' && state === 'HOLD') {\n    let durata = Math.round((Date.now() - (flow.get('heatStart') || Date.now())) / 1000);\n    flow.set('holdStart2', Date.now());\n    if (cicluId) {\n        queryMsg = {\n            topic: `UPDATE cicluri SET durata_heat=${durata} WHERE id=${cicluId}`,\n            payload: []\n        };\n    }\n}\n\n// HOLD → DRAIN : salvăm durata hold\n// ORICE stare → DRAIN (include manual drain din FILL, HEAT, HOLD, etc.)\nelse if (state === 'DRAIN') {\n    // Salvăm durata fazei anterioare, indiferent care era\n    if (prevState === 'HOLD') {\n        let durata = Math.round((Date.now() - (flow.get('holdStart2') || Date.now())) / 1000);\n        if (cicluId) {\n            queryMsg = {\n                topic: `UPDATE cicluri SET durata_hold=${durata} WHERE id=${cicluId}`,\n                payload: []\n            };\n        }\n    }\n    // Pentru FILL→DRAIN sau HEAT→DRAIN manual: durata_hold rămâne NULL în DB — corect\n\n    // drainStart se setează ÎNTOTDEAUNA la intrarea în DRAIN\n    flow.set('drainStart', Date.now());\n}\n\n// DRAIN → IDLE : finalizăm ciclul cu maxime\nelse if (prevState === 'DRAIN' && state === 'IDLE') {\n    let durata   = Math.round((Date.now() - (flow.get('drainStart') || Date.now())) / 1000);\n    let nivelMax = flow.get('maxLevel') ?? 0;\n    let tempMax  = flow.get('maxTemp')  ?? 0;\n\n    // Ciclu valid doar dacă a trecut prin FILL + HEAT (durate > 0)\n    let fillOk  = flow.get('fillStart')  !== null;\n    let heatOk  = flow.get('heatStart')  !== null;\n    let finalizat = (fillOk && heatOk) ? 1 : 0;\n\n    flow.set('maxLevel', null);\n    flow.set('maxTemp',  null);\n\n    if (cicluId) {\n        queryMsg = {\n            topic: `UPDATE cicluri SET end_time='${now}', durata_drain=${durata}, nivel_max=${nivelMax}, temp_max=${tempMax}, finalizat=${finalizat} WHERE id=${cicluId}`,\n            payload: []\n        };\n    }\n}\n\nflow.set('prevState', state);\n\nif (queryMsg) {\n    msg.topic   = queryMsg.topic;\n    msg.payload = queryMsg.payload;\n    return msg;\n}\nreturn null;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 920,
+        "y": 900,
+        "wires": [
+            [
+                "2728904392cdf547",
+                "16deb691630cbd23"
+            ]
+        ]
+    },
+    {
+        "id": "16deb691630cbd23",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 7",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "false",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1140,
+        "y": 900,
+        "wires": []
+    },
+    {
+        "id": "0ca3a0f25c5aad3a",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Get_ID",
+        "func": "// Dacă așteptăm să capturăm ID-ul după un INSERT\nif (flow.get('pendingCaptureId')) {\n    flow.set('pendingCaptureId', false);\n    // Trimitem un SELECT pentru a afla ultimul id inserat\n    msg.topic = \"SELECT last_insert_rowid() as id\";\n    msg.payload = [];\n    return msg;\n}\n\n// Dacă primim rezultatul SELECT-ului cu id-ul\nif (msg.payload && Array.isArray(msg.payload) && msg.payload[0] && msg.payload[0].id) {\n    let newId = msg.payload[0].id;\n    flow.set('cicluId', newId);\n}\n\nreturn null;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1540,
+        "y": 820,
+        "wires": [
+            [
+                "2728904392cdf547"
+            ]
+        ]
+    },
+    {
+        "id": "599ceab605a1aa98",
+        "type": "inject",
+        "z": "f721068ee1c4b26f",
+        "name": "Curatare Tabela",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "2400",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "DELETE FROM masuratori WHERE id NOT IN (SELECT id FROM masuratori ORDER BY id DESC LIMIT 10000)",
+        "payload": "[]",
+        "payloadType": "json",
+        "x": 1230,
+        "y": 760,
+        "wires": [
+            [
+                "2728904392cdf547"
+            ]
+        ]
+    },
+    {
+        "id": "e468ae810d6da599",
+        "type": "inject",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "30",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "str",
+        "x": 130,
+        "y": 1060,
+        "wires": [
+            [
+                "9645cb941acc6839",
+                "ba2329d1a3d094c0"
+            ]
+        ]
+    },
+    {
+        "id": "9645cb941acc6839",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Interogare KPI",
+        "func": "msg.topic = `SELECT \n  COUNT(*) as total_cicluri,\n  SUM(finalizat) as cicluri_complete,\n  AVG(CASE WHEN finalizat=1 THEN durata_fill END) as avg_fill,\n  AVG(CASE WHEN finalizat=1 THEN durata_heat END) as avg_heat,\n  AVG(CASE WHEN finalizat=1 THEN durata_hold END) as avg_hold,\n  AVG(CASE WHEN finalizat=1 THEN durata_drain END) as avg_drain,\n  AVG(CASE WHEN finalizat=1 THEN durata_fill+durata_heat+durata_hold+durata_drain END) as avg_total\nFROM cicluri`;\nmsg.payload = [];\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 320,
+        "y": 1060,
+        "wires": [
+            [
+                "08a3863f9bf80ce8"
+            ]
+        ]
+    },
+    {
+        "id": "08a3863f9bf80ce8",
+        "type": "sqlite",
+        "z": "f721068ee1c4b26f",
+        "mydb": "f5c52b30c12c3ab0",
+        "sqlquery": "msg.topic",
+        "sql": "",
+        "name": "SQLite DB",
+        "x": 570,
+        "y": 1060,
+        "wires": [
+            [
+                "eaec3088be0d7981",
+                "52b1996bde7f8e9c"
+            ]
+        ]
+    },
+    {
+        "id": "eaec3088be0d7981",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 6",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "false",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 760,
+        "y": 1180,
+        "wires": []
+    },
+    {
+        "id": "5db4168d7047d884",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "6968db5b74e169e7",
+        "name": "KPI Cicluri",
+        "order": 1,
+        "width": 21,
+        "height": 5,
+        "format": "<div style=\"padding:10px; font-family:sans-serif;\">\n  <h3>KPI Procesare Cicluri</h3>\n  <table style=\"width:100%; border-collapse:collapse;\">\n    <tr>\n      <td>Total cicluri pornite:</td>\n      <td><b>{{msg.payload[0].total_cicluri}}</b></td>\n    </tr>\n    <tr>\n      <td>Cicluri complete:</td>\n      <td><b>{{msg.payload[0].cicluri_complete}}</b></td>\n    </tr>\n    <tr>\n      <td>Rată succes:</td>\n      <td><b>{{(msg.payload[0].cicluri_complete / msg.payload[0].total_cicluri * 100).toFixed(1)}}%</b></td>\n    </tr>\n    <tr>\n      <td>Durată medie FILL:</td>\n      <td><b>{{msg.payload[0].avg_fill}}</b></td>\n    </tr>\n    <tr>\n      <td>Durată medie HEAT:</td>\n      <td><b>{{msg.payload[0].avg_heat}}</b></td>\n    </tr>\n    <tr>\n      <td>Durată medie HOLD:</td>\n      <td><b>{{msg.payload[0].avg_hold}}</b></td>\n    </tr>\n    <tr>\n      <td>Durată medie DRAIN:</td>\n      <td><b>{{msg.payload[0].avg_drain}}</b></td>\n    </tr>\n    <tr>\n      <td>Durată medie ciclu total:</td>\n      <td><b>{{msg.payload[0].avg_total}}</b></td>\n    </tr>\n  </table>\n</div>",
+        "storeOutMessages": true,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 910,
+        "y": 1060,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "76824e6501a61237",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Interogare Tabel M",
+        "func": "msg.topic = `SELECT timestamp, nivel, temperatura, stare \nFROM masuratori \nORDER BY id DESC LIMIT 10`;\nmsg.payload = [];\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 350,
+        "y": 1000,
+        "wires": [
+            [
+                "5be2b67bc5b2a326"
+            ]
+        ]
+    },
+    {
+        "id": "ba2329d1a3d094c0",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Interogare Tabel C",
+        "func": "msg.topic = `SELECT id, start_time, end_time, nivel_max, temp_max, \ndurata_fill, durata_heat, durata_hold, durata_drain, finalizat \nFROM cicluri \nORDER BY id DESC LIMIT 10`;\nmsg.payload = [];\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 350,
+        "y": 1120,
+        "wires": [
+            [
+                "6aedcae8f3f92eaf"
+            ]
+        ]
+    },
+    {
+        "id": "3f38e5812d9178ac",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "6968db5b74e169e7",
+        "name": "Istoric Masuratori",
+        "order": 2,
+        "width": 0,
+        "height": 0,
+        "format": "<div style=\"padding:10px; font-family:sans-serif;\">\n  <h3>Ultimele 10 Măsurători</h3>\n  <table style=\"width:100%; border-collapse:collapse;\" border=\"1\">\n    <tr style=\"background:#333; color:#fff;\">\n      <th>Timestamp</th><th>Nivel (cm)</th><th>Temp (°C)</th><th>Stare</th>\n    </tr>\n    <tr ng-repeat=\"row in msg.payload\">\n      <td>{{row.timestamp}}</td>\n      <td>{{row.nivel}}</td>\n      <td>{{row.temperatura}}</td>\n      <td>{{row.stare}}</td>\n    </tr>\n  </table>\n</div>",
+        "storeOutMessages": true,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 930,
+        "y": 1020,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "f9dd106bb0aeb866",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "6968db5b74e169e7",
+        "name": "Istoric Cicluri",
+        "order": 3,
+        "width": 0,
+        "height": 0,
+        "format": "<div style=\"padding:10px; font-family:sans-serif;\">\n  <h3>Ultimele 10 Cicluri</h3>\n  <table style=\"width:100%; border-collapse:collapse;\" border=\"1\">\n    <tr style=\"background:#333; color:#fff;\">\n      <th>ID</th><th>Start</th><th>End</th><th>Nivel Max</th><th>Temp Max</th>\n      <th>Fill(s)</th><th>Heat(s)</th><th>Hold(s)</th><th>Drain(s)</th><th>OK?</th>\n    </tr>\n    <tr ng-repeat=\"row in msg.payload\">\n      <td>{{row.id}}</td>\n      <td>{{row.start_time}}</td>\n      <td>{{row.end_time}}</td>\n      <td>{{row.nivel_max}}</td>\n      <td>{{row.temp_max}}</td>\n      <td>{{row.durata_fill}}</td>\n      <td>{{row.durata_heat}}</td>\n      <td>{{row.durata_hold}}</td>\n      <td>{{row.durata_drain}}</td>\n      <td>{{row.finalizat ? '✅' : '❌'}}</td>\n    </tr>\n  </table>\n</div>",
+        "storeOutMessages": true,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 910,
+        "y": 1100,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "5be2b67bc5b2a326",
+        "type": "sqlite",
+        "z": "f721068ee1c4b26f",
+        "mydb": "f5c52b30c12c3ab0",
+        "sqlquery": "msg.topic",
+        "sql": "",
+        "name": "SQLite DB",
+        "x": 570,
+        "y": 1000,
+        "wires": [
+            [
+                "3f38e5812d9178ac"
+            ]
+        ]
+    },
+    {
+        "id": "6aedcae8f3f92eaf",
+        "type": "sqlite",
+        "z": "f721068ee1c4b26f",
+        "mydb": "f5c52b30c12c3ab0",
+        "sqlquery": "msg.topic",
+        "sql": "",
+        "name": "SQLite DB",
+        "x": 570,
+        "y": 1120,
+        "wires": [
+            [
+                "f9dd106bb0aeb866"
+            ]
+        ]
+    },
+    {
+        "id": "b169148c49c10859",
+        "type": "inject",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "10",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "str",
+        "x": 130,
+        "y": 1000,
+        "wires": [
+            [
+                "76824e6501a61237"
+            ]
+        ]
+    },
+    {
+        "id": "52b1996bde7f8e9c",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Rotunjire",
+        "func": "const r = msg.payload[0];\n\nconst formateaza = (val) => {\n    if (val === null || val === undefined) return \"0 s\";\n    \n    val = Math.round(val * 100) / 100;\n    \n    if (val < 60) {\n        return val + \" s\";\n    }\n    \n    const minute = Math.floor(val / 60);\n    const secunde = Math.round(val % 60);\n    return minute + \"m \" + secunde + \"s\";\n};\n\nmsg.payload[0] = {\n    total_cicluri: r.total_cicluri,\n    cicluri_complete: r.cicluri_complete,\n    avg_fill: formateaza(r.avg_fill),\n    avg_heat: formateaza(r.avg_heat),\n    avg_hold: formateaza(r.avg_hold),\n    avg_drain: formateaza(r.avg_drain),\n    avg_total: formateaza(r.avg_total)\n};\n\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 740,
+        "y": 1060,
+        "wires": [
+            [
+                "5db4168d7047d884"
+            ]
+        ]
+    },
+    {
+        "id": "0f4dfe23bd0d365b",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 8",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "true",
+        "targetType": "full",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 720,
+        "y": 60,
+        "wires": []
+    },
+    {
+        "id": "45d27920a617e99a",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Alarme Detectie",
+        "func": "let alarme = global.get('alarme') || {};\n\nlet definitii = [\n    { id: 'highLevel', nume: 'Nivel critic', detaliu: 'Rezervor aproape plin (≤5cm)' },\n    { id: 'highTemp', nume: 'Temperatura critica', detaliu: 'Peste 85°C' },\n    { id: 'timeoutFill', nume: 'Timeout umplere', detaliu: 'FILL fara progres (>30s)' },\n    { id: 'timeoutHeat', nume: 'Timeout incalzire', detaliu: 'HEAT fara progres (>60s)' },\n    { id: 'timeoutDrain', nume: 'Timeout golire', detaliu: 'DRAIN fara progres (>30s)' },\n    { id: 'senzorNivelDefect', nume: 'Senzor nivel defect', detaliu: '15 citiri identice consecutive' },\n    { id: 'senzorTempDefect', nume: 'Senzor temp defect', detaliu: 'Citire initiala in afara 0-50°C' }\n];\n\nlet culoareOk = '#00d4aa';\nlet culoareAlarma = '#ff4444';\n\nlet lista = definitii.map(d => {\n    let activa = alarme[d.id] === true;\n    return {\n        nume: d.nume,\n        detaliu: d.detaliu,\n        status: activa ? 'ALARMA' : 'OK',\n        culoareStatus: activa ? culoareAlarma : culoareOk,\n        culoareBorder: activa ? culoareAlarma : '#1e3a5f'\n    };\n});\n\nlet nrActive = lista.filter(a => a.status === 'ALARMA').length;\n\nmsg.payload = {\n    alarme: lista,\n    sumar: nrActive === 0 ? 'TOATE NORMALE' : (nrActive + ' ALARMA(E) ACTIVA'),\n    culoareSumar: nrActive === 0 ? culoareOk : culoareAlarma,\n    fundalSumar: nrActive === 0 ? '#131c2e' : '#3a1414'\n};\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 840,
+        "y": 460,
+        "wires": [
+            [
+                "a5425eb90e5ddf6f",
+                "9e1cae518deff580"
+            ]
+        ]
+    },
+    {
+        "id": "a5425eb90e5ddf6f",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "grp_sensors",
+        "name": "Alarme",
+        "order": 16,
+        "width": 20,
+        "height": "5",
+        "format": "<div style=\"background:#0d1117; padding:12px; font-family:'Courier New', monospace;\">\n  <div style=\"background:{{msg.payload.fundalSumar}}; border:1px solid {{msg.payload.culoareSumar}}; border-radius:6px; padding:10px; margin-bottom:10px; text-align:center;\">\n    <span style=\"color:{{msg.payload.culoareSumar}}; font-weight:bold; font-size:16px;\">{{msg.payload.sumar}}</span>\n  </div>\n  <div style=\"display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:8px;\">\n    <div ng-repeat=\"a in msg.payload.alarme\" style=\"background:#131c2e; border:1px solid {{a.culoareBorder}}; border-radius:6px; padding:10px;\">\n      <div style=\"color:#cccccc; font-size:13px; margin-bottom:4px;\">{{a.nume}}</div>\n      <div style=\"color:#777777; font-size:11px; margin-bottom:6px;\">{{a.detaliu}}</div>\n      <div style=\"color:{{a.culoareStatus}}; font-weight:bold; font-size:14px;\">{{a.status}}</div>\n    </div>\n  </div>\n</div>",
+        "storeOutMessages": true,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 1260,
+        "y": 460,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "9e1cae518deff580",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "ac774cc2a8afbf8a",
+        "name": "Alarme Student",
+        "order": 8,
+        "width": 21,
+        "height": 5,
+        "format": "<div style=\"background:#0d1117; padding:12px; font-family:'Courier New', monospace;\">\n  <div style=\"background:{{msg.payload.fundalSumar}}; border:1px solid {{msg.payload.culoareSumar}}; border-radius:6px; padding:10px; margin-bottom:10px; text-align:center;\">\n    <span style=\"color:{{msg.payload.culoareSumar}}; font-weight:bold; font-size:16px;\">{{msg.payload.sumar}}</span>\n  </div>\n  <div style=\"display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:8px;\">\n    <div ng-repeat=\"a in msg.payload.alarme\" style=\"background:#131c2e; border:1px solid {{a.culoareBorder}}; border-radius:6px; padding:10px;\">\n      <div style=\"color:#cccccc; font-size:13px; margin-bottom:4px;\">{{a.nume}}</div>\n      <div style=\"color:#777777; font-size:11px; margin-bottom:6px;\">{{a.detaliu}}</div>\n      <div style=\"color:{{a.culoareStatus}}; font-weight:bold; font-size:14px;\">{{a.status}}</div>\n    </div>\n  </div>\n</div>",
+        "storeOutMessages": true,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 1060,
+        "y": 480,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "a259fe9927da641a",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "grp_sensors",
+        "name": "Status Pompe",
+        "order": 10,
+        "width": 0,
+        "height": 0,
+        "format": "<div style=\"padding:12px; font-family:'Courier New', monospace; display:flex; gap:10px;\">\n  <div ng-repeat=\"p in msg.payload.pompe\" style=\"background:#131c2e; border:1px solid {{p.activa ? '#00d4aa' : '#1e3a5f'}}; border-radius:6px; padding:10px; flex:1; text-align:center;\">\n    <div style=\"color:#cccccc; font-size:14px; font-weight:bold;\">{{p.nume}}</div>\n    <div style=\"color:{{p.activa ? '#00d4aa' : '#555555'}}; font-size:18px; font-weight:bold; margin:6px 0;\">{{p.activa ? 'ON' : 'OFF'}}</div>\n    <div style=\"color:#777777; font-size:11px;\">{{p.eticheta}}</div>\n  </div>\n</div>",
+        "storeOutMessages": true,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 1280,
+        "y": 520,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "3c9b86739b3d948f",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Status Pompe",
+        "func": "let p1 = msg.payload.p1;\nlet p2 = msg.payload.p2;\n\nmsg.payload = {\n    pompe: [\n        { nume: 'P1', eticheta: 'Golire', activa: p1 },\n        { nume: 'P2', eticheta: 'Umplere', activa: p2 }\n    ]\n};\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 840,
+        "y": 520,
+        "wires": [
+            [
+                "a259fe9927da641a",
+                "8966150ff48f6fd0"
+            ]
+        ]
+    },
+    {
+        "id": "8966150ff48f6fd0",
+        "type": "ui_template",
+        "z": "f721068ee1c4b26f",
+        "group": "ac774cc2a8afbf8a",
+        "name": "Status Pompe Student",
+        "order": 7,
+        "width": 21,
+        "height": 3,
+        "format": "<div style=\"padding:12px; font-family:'Courier New', monospace; display:flex; gap:10px;\">\n  <div ng-repeat=\"p in msg.payload.pompe\" style=\"background:#131c2e; border:1px solid {{p.activa ? '#00d4aa' : '#1e3a5f'}}; border-radius:6px; padding:10px; flex:1; text-align:center;\">\n    <div style=\"color:#cccccc; font-size:14px; font-weight:bold;\">{{p.nume}}</div>\n    <div style=\"color:{{p.activa ? '#00d4aa' : '#555555'}}; font-size:18px; font-weight:bold; margin:6px 0;\">{{p.activa ? 'ON' : 'OFF'}}</div>\n    <div style=\"color:#777777; font-size:11px;\">{{p.eticheta}}</div>\n  </div>\n</div>",
+        "storeOutMessages": true,
+        "fwdInMessages": true,
+        "resendOnRefresh": true,
+        "templateScope": "local",
+        "className": "",
+        "x": 1080,
+        "y": 540,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "93a588667ce4f793",
+        "type": "function",
+        "z": "f721068ee1c4b26f",
+        "name": "Alarme ModBus",
+        "func": "let alarme = global.get('alarme') || {};\n\nmsg.payload = {\n    value: [\n        alarme.highLevel         ? true : false,   // coil 10 (000011 / %M10)\n        alarme.highTemp          ? true : false,   // coil 11 (000012 / %M11)\n        alarme.timeoutFill       ? true : false,   // coil 12 (000013 / %M12)\n        alarme.timeoutHeat       ? true : false,   // coil 13 (000014 / %M13)\n        alarme.timeoutDrain      ? true : false,   // coil 14 (000015 / %M14)\n        alarme.senzorNivelDefect ? true : false,   // coil 15 (000016 / %M15)\n        alarme.senzorTempDefect  ? true : false    // coil 16 (000017 / %M16)\n    ],\n    fc: 15,\n    unitid: 1, \n    address: 10,\n    quantity: 7\n};\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 620,
+        "y": 640,
+        "wires": [
+            [
+                "fb59474949ef2c27"
+            ]
+        ]
+    },
+    {
+        "id": "ce832b92da2e4b4e",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 9",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1020,
+        "y": 700,
+        "wires": []
+    },
+    {
+        "id": "3d27e25c766d1245",
+        "type": "exec",
+        "z": "f721068ee1c4b26f",
+        "command": "shutdown -h now",
+        "addpay": "",
+        "append": "",
+        "useSpawn": "false",
+        "timer": "",
+        "winHide": false,
+        "oldrc": false,
+        "name": "Shutdown",
+        "x": 1620,
+        "y": 660,
+        "wires": [
+            [],
+            [],
+            []
+        ]
+    },
+    {
+        "id": "28dac3b1d332cc0e",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 10",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1000,
+        "y": 580,
+        "wires": []
+    },
+    {
+        "id": "4f610cae3d150723",
+        "type": "modbus-flex-write",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "showStatusActivities": false,
+        "showErrors": false,
+        "showWarnings": true,
+        "server": "3dabe59e47f42948",
+        "emptyMsgOnFail": false,
+        "keepMsgProperties": false,
+        "delayOnStart": false,
+        "startDelayTime": "",
+        "x": 790,
+        "y": 580,
+        "wires": [
+            [
+                "28dac3b1d332cc0e"
+            ],
+            [
+                "3c1867c8fed17aa4"
+            ]
+        ]
+    },
+    {
+        "id": "fb59474949ef2c27",
+        "type": "modbus-flex-write",
+        "z": "f721068ee1c4b26f",
+        "name": "",
+        "showStatusActivities": false,
+        "showErrors": false,
+        "showWarnings": true,
+        "server": "3dabe59e47f42948",
+        "emptyMsgOnFail": false,
+        "keepMsgProperties": false,
+        "delayOnStart": false,
+        "startDelayTime": "",
+        "x": 810,
+        "y": 640,
+        "wires": [
+            [
+                "3c1867c8fed17aa4"
+            ],
+            [
+                "ce832b92da2e4b4e"
+            ]
+        ]
+    },
+    {
+        "id": "b1089c7c0241e580",
+        "type": "debug",
+        "z": "f721068ee1c4b26f",
+        "name": "debug 11",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "false",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1200,
+        "y": 660,
+        "wires": []
+    },
+    {
+        "id": "9f10f1086a18c017",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 2,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "9a0901f3fa576f0c",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 4,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "2584f88a653f869d",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 6,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "ca0378489663a455",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 7,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "3c66d6300e5eee72",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 8,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "131e936988df57d3",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 9,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "5c20969bdece455c",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 10,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "9adaf8c2f506ac5c",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 11,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "4d853391e77c44f9",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 12,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "700846b909c5b432",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 13,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "0bcad9c9edd599cf",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 14,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "a582f6ba54598032",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "grp_sensors",
+        "order": 15,
+        "width": 1,
+        "height": 1
+    },
+    {
+        "id": "1a99a98972c5a9e8",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "ac774cc2a8afbf8a",
+        "order": 1,
+        "width": 4,
+        "height": 1
+    },
+    {
+        "id": "98c0c89d0c423e9c",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "ac774cc2a8afbf8a",
+        "order": 3,
+        "width": 4,
+        "height": 1
+    },
+    {
+        "id": "3cd91beb6bc99a8d",
+        "type": "ui_spacer",
+        "z": "f721068ee1c4b26f",
+        "name": "spacer",
+        "group": "ac774cc2a8afbf8a",
+        "order": 10,
+        "width": 18,
+        "height": 1
+    },
+    {
+        "id": "grp_status",
+        "type": "ui_group",
+        "name": "Status",
+        "tab": "ui_tab_batch",
+        "order": 1,
+        "disp": true,
+        "width": 8,
+        "collapse": false
+    },
+    {
+        "id": "grp_sensors",
+        "type": "ui_group",
+        "name": "Senzori",
+        "tab": "ui_tab_batch",
+        "order": 3,
+        "disp": true,
+        "width": 20,
+        "collapse": false
+    },
+    {
+        "id": "grp_control",
+        "type": "ui_group",
+        "name": "Control Batch",
+        "tab": "ui_tab_batch",
+        "order": 2,
+        "disp": true,
+        "width": 12,
+        "collapse": false
+    },
+    {
+        "id": "f5c52b30c12c3ab0",
+        "type": "sqlitedb",
+        "db": "/home/batch_process.db",
+        "mode": "RWC"
+    },
+    {
+        "id": "819c230ccd7a7973",
+        "type": "ui_group",
+        "name": "Dashboard",
+        "tab": "ui_tab_batch",
+        "order": 4,
+        "disp": false,
+        "width": 1,
+        "collapse": false,
+        "className": ""
+    },
+    {
+        "id": "ac774cc2a8afbf8a",
+        "type": "ui_group",
+        "name": "Monitor",
+        "tab": "5aa4922c206f3618",
+        "order": 1,
+        "disp": true,
+        "width": 21,
+        "collapse": false,
+        "className": ""
+    },
+    {
+        "id": "6968db5b74e169e7",
+        "type": "ui_group",
+        "name": "Tabele",
+        "tab": "2f7d5b5fd182f8f8",
+        "order": 1,
+        "disp": true,
+        "width": 21,
+        "collapse": false,
+        "className": ""
+    },
+    {
+        "id": "3dabe59e47f42948",
+        "type": "modbus-client",
+        "name": "",
+        "clienttype": "tcp",
+        "bufferCommands": true,
+        "stateLogEnabled": false,
+        "queueLogEnabled": false,
+        "failureLogEnabled": true,
+        "tcpHost": "127.0.0.1",
+        "tcpPort": 502,
+        "tcpType": "DEFAULT",
+        "serialPort": "/dev/ttyUSB",
+        "serialType": "RTU-BUFFERD",
+        "serialBaudrate": 9600,
+        "serialDatabits": 8,
+        "serialStopbits": 1,
+        "serialParity": "none",
+        "serialConnectionDelay": 100,
+        "serialAsciiResponseStartDelimiter": "0x3A",
+        "unit_id": 255,
+        "commandDelay": 1,
+        "clientTimeout": 1000,
+        "reconnectOnTimeout": true,
+        "reconnectTimeout": 2000,
+        "parallelUnitIdsAllowed": true,
+        "showErrors": false,
+        "showWarnings": true,
+        "showLogs": true
+    },
+    {
+        "id": "ui_tab_batch",
+        "type": "ui_tab",
+        "name": "Proces Batch",
+        "icon": "dashboard",
+        "order": 2,
+        "disabled": false,
+        "hidden": false
+    },
+    {
+        "id": "5aa4922c206f3618",
+        "type": "ui_tab",
+        "name": "Student",
+        "icon": "dashboard",
+        "order": 1,
+        "disabled": false,
+        "hidden": false
+    },
+    {
+        "id": "2f7d5b5fd182f8f8",
+        "type": "ui_tab",
+        "name": "Rapoarte",
+        "icon": "dashboard",
+        "order": 3,
+        "disabled": false,
+        "hidden": false
+    },
+    {
+        "id": "9147ecd6ff365001",
+        "type": "global-config",
+        "env": [],
+        "modules": {
+            "node-red-contrib-python3-function": "0.0.4",
+            "node-red-dashboard": "3.6.6",
+            "node-red-node-sqlite": "2.0.1",
+            "node-red-contrib-modbus": "5.45.2"
+        }
+    }
+]
